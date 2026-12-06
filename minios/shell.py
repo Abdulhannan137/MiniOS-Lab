@@ -2,7 +2,7 @@
 import random
 import shlex
 
-from . import scheduler
+from . import banker, scheduler
 from .pcb import MiniOSError, ProcessTable, parse_int
 
 PROMPT = "minios> "
@@ -20,6 +20,7 @@ class Shell:
         self.table = ProcessTable()
         self.seed = seed
         self.rng = random.Random(seed)
+        self.bank_state = None      # Banker state, set by the bankers command
         # command name -> (handler, usage text, short description)
         self.commands = {
             "help": (self.cmd_help, "help", "list all commands"),
@@ -31,6 +32,10 @@ class Shell:
             "reset": (self.cmd_reset, "reset", "clear the process table"),
             "sched": (self.cmd_sched, "sched <fcfs|sjf|srtf|rr|priority> [quantum]",
                       "run a CPU scheduling algorithm"),
+            "bankers": (self.cmd_bankers, "bankers <file>",
+                        "load a Banker's state, print Need and SAFE/UNSAFE"),
+            "request": (self.cmd_request, "request <pid> <r1 r2 ...>",
+                        "Banker's resource request (pid like 1 or P1)"),
             "exit": (self.cmd_exit, "exit", "leave MiniOS"),
         }
 
@@ -145,6 +150,22 @@ class Shell:
             quantum = parse_int(args[1], "quantum", 1)
         result = scheduler.run(self.table.runnable(), algo, quantum)
         print(scheduler.format_result(result))
+
+    # ---------- M3 commands ----------
+
+    def cmd_bankers(self, args):
+        self.need_args(args, 1, "bankers <file>")
+        self.bank_state = banker.load_banker(args[0])
+        print(self.bank_state.report())
+
+    def cmd_request(self, args):
+        if len(args) < 2:
+            raise MiniOSError(2, "usage: request <pid> <r1 r2 ...>")
+        if self.bank_state is None:
+            raise MiniOSError(8, "no Banker's state loaded (use bankers <file> first)")
+        pid = banker.parse_pid(args[0])
+        req = [parse_int(x, "resource", 0) for x in args[1:]]
+        print(self.bank_state.request(pid, req))
 
     def cmd_exit(self, args):
         print("Bye")
