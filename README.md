@@ -1,11 +1,9 @@
-# MiniOS Lab
 
 CS 225 Operating Systems semester project. MiniOS is a command-line simulator of
 the core operating-system subsystems (processes, CPU scheduling, synchronization,
 deadlock avoidance and memory management), plus an experiment on the real Linux
 kernel and a benchmark that compares scheduling policies.
 
-Author: Abdul Hannan (242865), BS Data Science.
 
 ## Requirements
 
