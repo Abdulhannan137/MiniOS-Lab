@@ -2,6 +2,7 @@
 import random
 import shlex
 
+from . import scheduler
 from .pcb import MiniOSError, ProcessTable, parse_int
 
 PROMPT = "minios> "
@@ -28,6 +29,8 @@ class Shell:
                       "create a new process"),
             "kill": (self.cmd_kill, "kill <pid>", "terminate a process"),
             "reset": (self.cmd_reset, "reset", "clear the process table"),
+            "sched": (self.cmd_sched, "sched <fcfs|sjf|srtf|rr|priority> [quantum]",
+                      "run a CPU scheduling algorithm"),
             "exit": (self.cmd_exit, "exit", "leave MiniOS"),
         }
 
@@ -130,6 +133,18 @@ class Shell:
         self.need_args(args, 0, "reset")
         self.table.reset()
         print("Process table cleared")
+
+    # ---------- M1 command ----------
+
+    def cmd_sched(self, args):
+        if len(args) not in (1, 2):
+            raise MiniOSError(2, "usage: sched <fcfs|sjf|srtf|rr|priority> [quantum]")
+        algo = args[0].lower()
+        quantum = scheduler.DEFAULT_QUANTUM
+        if len(args) == 2:
+            quantum = parse_int(args[1], "quantum", 1)
+        result = scheduler.run(self.table.runnable(), algo, quantum)
+        print(scheduler.format_result(result))
 
     def cmd_exit(self, args):
         print("Bye")
