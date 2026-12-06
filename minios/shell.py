@@ -3,6 +3,7 @@ import random
 import shlex
 
 from . import banker, scheduler
+from .memory import ContiguousMemory, Paging
 from .pcb import MiniOSError, ProcessTable, parse_int
 
 PROMPT = "minios> "
@@ -21,6 +22,8 @@ class Shell:
         self.seed = seed
         self.rng = random.Random(seed)
         self.bank_state = None      # Banker state, set by the bankers command
+        self.memory = None          # contiguous memory, set by mem init
+        self.paging = Paging()      # page size and page tables
         # command name -> (handler, usage text, short description)
         self.commands = {
             "help": (self.cmd_help, "help", "list all commands"),
@@ -36,6 +39,16 @@ class Shell:
                         "load a Banker's state, print Need and SAFE/UNSAFE"),
             "request": (self.cmd_request, "request <pid> <r1 r2 ...>",
                         "Banker's resource request (pid like 1 or P1)"),
+            "mem": (self.cmd_mem, "mem | mem init <KB>",
+                    "show the memory map, or create a memory of <KB>"),
+            "malloc": (self.cmd_malloc, "malloc <pid> <KB> <first|best|worst>",
+                       "allocate a contiguous block"),
+            "free": (self.cmd_free, "free <pid>", "release a process's block"),
+            "pagesize": (self.cmd_pagesize, "pagesize <bytes>", "set the page size"),
+            "pagetable": (self.cmd_pagetable, "pagetable <pid> <f0 f1 ...>",
+                          "define a process's page table"),
+            "translate": (self.cmd_translate, "translate <pid> <logical>",
+                          "logical to physical address"),
             "exit": (self.cmd_exit, "exit", "leave MiniOS"),
         }
 
@@ -166,6 +179,54 @@ class Shell:
         pid = banker.parse_pid(args[0])
         req = [parse_int(x, "resource", 0) for x in args[1:]]
         print(self.bank_state.request(pid, req))
+
+    # ---------- M4 commands ----------
+
+    def need_memory(self):
+        if self.memory is None:
+            raise MiniOSError(8, "memory not created (use mem init <KB> first)")
+        return self.memory
+
+    def cmd_mem(self, args):
+        if len(args) == 2 and args[0].lower() == "init":
+            self.memory = ContiguousMemory(parse_int(args[1], "memory size", 1))
+            print(f"Memory created: {self.memory.total} KB")
+        elif not args:
+            print(self.need_memory().report())
+        else:
+            raise MiniOSError(2, "usage: mem | mem init <KB>")
+
+    def cmd_malloc(self, args):
+        self.need_args(args, 3, "malloc <pid> <KB> <first|best|worst>")
+        pid = parse_int(args[0], "pid", 0)
+        size = parse_int(args[1], "size", 1)
+        start = self.need_memory().malloc(pid, size, args[2].lower())
+        print(f"P{pid} allocated {size} KB at [{start}-{start + size}] using {args[2].lower()} fit")
+
+    def cmd_free(self, args):
+        self.need_args(args, 1, "free <pid>")
+        pid = parse_int(args[0], "pid", 0)
+        self.need_memory().free(pid)
+        print(f"P{pid} freed")
+
+    def cmd_pagesize(self, args):
+        self.need_args(args, 1, "pagesize <bytes>")
+        self.paging.set_page_size(parse_int(args[0], "page size", 1))
+        print(f"Page size set to {self.paging.page_size} bytes")
+
+    def cmd_pagetable(self, args):
+        if len(args) < 2:
+            raise MiniOSError(2, "usage: pagetable <pid> <f0 f1 ...>")
+        pid = parse_int(args[0], "pid", 0)
+        frames = [parse_int(f, "frame", 0) for f in args[1:]]
+        self.paging.set_table(pid, frames)
+        print(f"Page table for P{pid}: " + " ".join(f"{i}->{f}" for i, f in enumerate(frames)))
+
+    def cmd_translate(self, args):
+        self.need_args(args, 2, "translate <pid> <logical>")
+        pid = parse_int(args[0], "pid", 0)
+        logical = parse_int(args[1], "logical address", 0)
+        print(self.paging.translate(pid, logical))
 
     def cmd_exit(self, args):
         print("Bye")
