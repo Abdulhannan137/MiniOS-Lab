@@ -2,7 +2,7 @@
 import random
 import shlex
 
-from . import banker, scheduler, sync_lab
+from . import banker, bench, scheduler, sync_lab
 from .memory import ContiguousMemory, Paging
 from .pcb import MiniOSError, ProcessTable, parse_int
 
@@ -51,6 +51,8 @@ class Shell:
                           "logical to physical address"),
             "sync": (self.cmd_sync, "sync <bounded-buffer|race|philosophers> [threads] [seconds]",
                      "run a real multithreaded synchronization demo"),
+            "bench": (self.cmd_bench, "bench",
+                      "run all algorithms on 3 workloads x 10 seeds -> results/bench.csv"),
             "exit": (self.cmd_exit, "exit", "leave MiniOS"),
         }
 
@@ -273,6 +275,29 @@ class Shell:
         else:
             raise MiniOSError(3, f"unknown problem '{problem}' "
                                  f"(use bounded-buffer, race, philosophers)")
+
+    # ---------- M6 command ----------
+
+    def cmd_bench(self, args):
+        # CLO 3: run FCFS, SJF, SRTF, Priority and RR (q = 1, 2, 4, 8, 16) on the
+        # three workloads with 10 seeds each, save every result row to bench.csv
+        # and print the mean waiting time per workload so the trend is visible.
+        self.need_args(args, 0, "bench")
+        first = self.seed if self.seed is not None else 1
+        seeds = list(range(first, first + len(bench.SEEDS)))
+        rows = bench.run_all(seeds)
+        path = bench.write_csv(rows)
+        print(f"Wrote {len(rows)} rows to {path} (seeds {seeds[0]}-{seeds[-1]})")
+        print(f"{'WORKLOAD':<13}{'ALGO':<10}{'MEAN_WT':>9}{'MEAN_RT':>9}{'SWITCHES':>10}")
+        groups = {}
+        for r in rows:
+            key = (r["workload"], r["algo"] + (f"-q{r['quantum']}" if r["quantum"] else ""))
+            groups.setdefault(key, []).append(r)
+        for (kind, algo), rs in groups.items():
+            n = len(rs)
+            print(f"{kind:<13}{algo:<10}{sum(r['avg_wt'] for r in rs) / n:>9.2f}"
+                  f"{sum(r['avg_rt'] for r in rs) / n:>9.2f}"
+                  f"{sum(r['switches'] for r in rs) / n:>10.1f}")
 
     def cmd_exit(self, args):
         print("Bye")
