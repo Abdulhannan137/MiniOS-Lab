@@ -46,4 +46,3 @@ def test_sync_command_errors(capsys):
     assert out[0].startswith("ERR 3:")
     assert out[1].startswith("ERR 3:")
     assert out[2].startswith("ERR 2:")
-
