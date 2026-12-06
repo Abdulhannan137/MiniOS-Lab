@@ -2,7 +2,7 @@
 import random
 import shlex
 
-from . import banker, scheduler
+from . import banker, scheduler, sync_lab
 from .memory import ContiguousMemory, Paging
 from .pcb import MiniOSError, ProcessTable, parse_int
 
@@ -49,6 +49,8 @@ class Shell:
                           "define a process's page table"),
             "translate": (self.cmd_translate, "translate <pid> <logical>",
                           "logical to physical address"),
+            "sync": (self.cmd_sync, "sync <bounded-buffer|race|philosophers> [threads] [seconds]",
+                     "run a real multithreaded synchronization demo"),
             "exit": (self.cmd_exit, "exit", "leave MiniOS"),
         }
 
@@ -227,6 +229,50 @@ class Shell:
         pid = parse_int(args[0], "pid", 0)
         logical = parse_int(args[1], "logical address", 0)
         print(self.paging.translate(pid, logical))
+
+    # ---------- M2 command ----------
+
+    def cmd_sync(self, args):
+        # Lecture 8 and 9: runs one of the three synchronization demos with real
+        # threads and prints a summary that proves the synchronization worked.
+        usage = "sync <bounded-buffer|race|philosophers> [threads] [seconds]"
+        if not 1 <= len(args) <= 3:
+            raise MiniOSError(2, f"usage: {usage}")
+        problem = args[0].lower()
+        if problem == "race" and len(args) == 3:
+            raise MiniOSError(2, "usage: sync race [threads]")
+        threads = parse_int(args[1], "threads", 1) if len(args) >= 2 else None
+        seconds = parse_int(args[2], "seconds", 1) if len(args) == 3 else 2
+        if problem == "bounded-buffer":
+            n = threads or 2
+            print(f"Bounded buffer: {n} producers, {n} consumers, buffer size "
+                  f"{sync_lab.BUFFER_SIZE}, {seconds} s")
+            s = sync_lab.bounded_buffer(n, n, seconds, seed=self.seed)
+            print(f"RESULT: produced={s['produced']} consumed={s['consumed']} "
+                  f"left_in_buffer={s['left_in_buffer']} max_in_buffer={s['max_in_buffer']}"
+                  f"/{sync_lab.BUFFER_SIZE}")
+        elif problem == "race":
+            n = threads or 2
+            print(f"Race: {n} threads each add 1 to a shared counter "
+                  f"{sync_lab.RACE_INCREMENTS:,} times")
+            for use_lock in (False, True):
+                r = sync_lab.race(use_lock=use_lock, threads=n)
+                label = "WITH lock   " if use_lock else "WITHOUT lock"
+                print(f"{label}: expected={r['expected']} total={r['total']} "
+                      f"lost_updates={r['lost']}")
+        elif problem == "philosophers":
+            n = threads or 5
+            if n < 2:
+                raise MiniOSError(3, "need at least 2 philosophers")
+            print(f"Dining philosophers: {n} philosophers, {seconds} s, "
+                  f"lower-numbered fork first")
+            meals = sync_lab.philosophers(n, seconds, seed=self.seed)
+            print("RESULT: meals " + " ".join(f"P{i}={m}" for i, m in enumerate(meals)))
+            print(f"Every philosopher ate at least once: {'YES' if min(meals) > 0 else 'NO'}; "
+                  f"no deadlock (all threads finished)")
+        else:
+            raise MiniOSError(3, f"unknown problem '{problem}' "
+                                 f"(use bounded-buffer, race, philosophers)")
 
     def cmd_exit(self, args):
         print("Bye")
