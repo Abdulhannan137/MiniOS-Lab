@@ -56,7 +56,7 @@ starting with `#` are skipped, and `exit` stops the script.
 | `translate <pid> <logical>` | M4 | `PAGE= OFFSET= FRAME= PHYSICAL=` or `INVALID: page beyond page table` |
 | `bench` | M6 | 3 workloads x 10 seeds x all algorithms, writes `results/bench.csv` |
 
-Example session:
+Example session
 
 ```
 minios> load workloads/sample.csv
