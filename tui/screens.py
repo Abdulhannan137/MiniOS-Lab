@@ -7,6 +7,7 @@ import threading
 import time
 
 from minios import banker, scheduler, sync_lab
+from minios.memory import STRATEGIES, ContiguousMemory
 from minios.pcb import MiniOSError, parse_int
 
 from . import gantt
@@ -493,5 +494,217 @@ def banker_screen(ui, state):
                 state.bank_state = banker.load_banker(path)
                 ui.notice(title, f"Loaded {path}: {state.bank_state.n} processes, "
                                  f"{state.bank_state.m} resources")
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+
+# ---------------------------------------------------------------- M4 -------
+
+# The memory layout of tests/test_memory.py: holes of 300 KB, 100 KB and 400 KB.
+EXAMPLE_STEPS = [("malloc", 1, 300), ("malloc", 2, 100), ("malloc", 3, 100),
+                 ("malloc", 4, 100), ("free", 1, None), ("free", 3, None)]
+
+
+def need_memory(state):
+    if state.memory is None:
+        raise MiniOSError(8, "memory not created (use 1 Create memory first)")
+    return state.memory
+
+
+def memory_bar(mem, width):
+    """Cut the bar into one piece per block, sized by KB: [(x_from, x_to, owner)]."""
+    pieces, x = [], 0
+    for start, size, owner in mem.blocks:
+        x_to = round((start + size) * width / mem.total)
+        x_to = max(x_to, x + 1)              # a tiny block still gets one cell
+        pieces.append((x, min(x_to, width), owner))
+        x = x_to
+    return pieces
+
+
+def memory_map(ui, mem, message="", pair=OK):
+    # Lecture 12: draws the blocks of ContiguousMemory as one coloured bar (holes
+    # dotted), then the block list and the fragmentation numbers from stats().
+    title = "M4  Memory Management  -  memory map"
+    while True:
+        if ui.too_small():
+            continue
+        h, w = ui.size()
+        y = ui.frame(title, "B back   Q quit")
+        if message:
+            ui.put(y, 2, message, curses.color_pair(pair) | curses.A_BOLD)
+            y += 2
+        width = w - 4
+        for x_from, x_to, owner in memory_bar(mem, width):
+            cells = x_to - x_from
+            if cells <= 0:
+                continue
+            label = "free" if owner is None else f"P{owner}"
+            text = (label if len(label) <= cells else "").center(cells)
+            if owner is None:
+                ui.put(y, 2 + x_from, text.replace(" ", "."), curses.A_DIM)
+            else:
+                attr = curses.color_pair(7 + owner % 6)   # same colour per PID
+                ui.put(y, 2 + x_from, text, attr | curses.A_BOLD)
+        ui.put(y + 1, 2, "0", curses.color_pair(INFO))
+        ui.put(y + 1, 2 + width - len(str(mem.total)), str(mem.total), curses.color_pair(INFO))
+        rows = [[f"{start}-{start + size}", size, "FREE (hole)" if owner is None else f"P{owner}"]
+                for start, size, owner in mem.blocks]
+        lines = table_lines(["ADDRESS (KB)", "SIZE KB", "OWNER"], rows)
+        room = h - (y + 3) - 4
+        for i, line in enumerate(lines[:room]):
+            ui.put(y + 3 + i, 2, line)
+        if len(lines) > room:
+            ui.put(y + 3 + room, 2, f"... {len(lines) - room} more blocks", curses.A_DIM)
+        free, largest = mem.stats()
+        ui.put(h - 3, 2, f"Total {mem.total} KB   EXTERNAL_FRAGMENTATION={free} KB   "
+                         f"LARGEST_HOLE={largest} KB   HOLES={len(mem.holes())}",
+               curses.color_pair(INFO) | curses.A_BOLD)
+        if ui.key() in (27, ord("b"), ord("B"), 10, 13, curses.KEY_ENTER):
+            return
+
+
+def ask_strategy(ui):
+    text = ui.ask("Strategy first / best / worst [Enter = first]:", "first").lower()
+    if text not in STRATEGIES:
+        raise MiniOSError(3, f"unknown strategy '{text}' (use first, best, worst)")
+    return text
+
+
+def compare_fits(ui, mem):
+    # Lecture 12: asks ContiguousMemory.choose_hole() which hole each strategy
+    # would pick for the same size. Nothing is allocated here.
+    size = parse_int(ui.ask("Size to place (KB):"), "size", 1)
+    rows = []
+    for strategy in STRATEGIES:
+        hole = mem.choose_hole(size, strategy)
+        if hole is None:
+            rows.append([strategy, "-", "-", "no hole is big enough"])
+        else:
+            start, hole_size, _ = hole
+            rows.append([strategy, f"{start}-{start + hole_size}", hole_size,
+                         f"placed at [{start}-{start + size}], {hole_size - size} KB hole left"])
+    free, largest = mem.stats()
+    lines = [f"Where would a {size} KB process go?  (free {free} KB in "
+             f"{len(mem.holes())} holes, largest {largest} KB)", ""]
+    lines += table_lines(["STRATEGY", "HOLE (KB)", "HOLE SIZE", "RESULT"], rows) + [""]
+    lines += ["first = lowest address that fits, best = smallest hole that fits,",
+              "worst = largest hole. Ties go to the lower address."]
+    if largest < size <= free:
+        lines += ["", (f"External fragmentation: {free} KB are free in total, but no "
+                       f"single hole has {size} KB.", ERROR)]
+    ui.view("M4  Memory Management  -  compare first / best / worst", lines)
+
+
+def paging_screen(ui, state):
+    # Lecture 13: paging with minios.memory.Paging. translate() splits the logical
+    # address into page and offset and looks the page up in the page table.
+    title = "M4  Memory Management  -  paging"
+    p = state.paging
+    items = [("Set page size", "in bytes, e.g. 4096"),
+             ("Set page table", "frames of one process, e.g. 5 2 7 1"),
+             ("Translate an address", "logical -> page, offset, frame, physical"),
+             ("Show page tables", "all processes")]
+    while True:
+        size = "not set" if p.page_size is None else f"{p.page_size} bytes"
+        choice = ui.menu(title, items, f"Page size: {size}   Page tables: {len(p.tables)}")
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                p.set_page_size(parse_int(ui.ask("Page size in bytes [Enter = 4096]:", "4096"),
+                                          "page size", 1))
+                ui.notice(title, f"Page size set to {p.page_size} bytes")
+            elif choice == 1:
+                pid = parse_int(ui.ask("PID:"), "pid", 0)
+                frames = [parse_int(f, "frame", 0) for f in
+                          ui.ask("Frames for page 0, 1, 2 ... (e.g. 5 2 7 1):").split()]
+                p.set_table(pid, frames)
+                ui.notice(title, f"Page table for P{pid}: "
+                                 + " ".join(f"{i}->{f}" for i, f in enumerate(frames)))
+            elif choice == 2:
+                pid = parse_int(ui.ask("PID:"), "pid", 0)
+                logical = parse_int(ui.ask("Logical address:"), "logical address", 0)
+                result = p.translate(pid, logical)
+                lines = [f"P{pid}  logical address {logical}  (page size {p.page_size})", "",
+                         (result, OK if result.startswith("PAGE") else ERROR), ""]
+                if result.startswith("PAGE"):
+                    v = dict(part.split("=") for part in result.split())
+                    lines += [f"page   = {logical} // {p.page_size} = {v['PAGE']}",
+                              f"offset = {logical} % {p.page_size} = {v['OFFSET']}",
+                              f"frame  = page table[{v['PAGE']}] = {v['FRAME']}",
+                              f"physical = {v['FRAME']} x {p.page_size} + {v['OFFSET']} "
+                              f"= {v['PHYSICAL']}"]
+                else:
+                    lines.append(f"P{pid} has only {len(p.tables[pid])} pages "
+                                 f"(0 to {len(p.tables[pid]) - 1}).")
+                ui.view(title + "  -  translate", lines)
+            elif choice == 3:
+                rows = [[f"P{pid}", " ".join(f"{i}->{f}" for i, f in enumerate(frames))]
+                        for pid, frames in sorted(p.tables.items())]
+                ui.view(title + "  -  page tables",
+                        table_lines(["PROCESS", "PAGE -> FRAME"], rows) if rows
+                        else [("(no page tables yet - use 2 Set page table)", WARN)])
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+def memory_screen(ui, state):
+    # Lecture 12 and 13: contiguous allocation (first/best/worst fit, holes,
+    # coalescing, external fragmentation) and paging, all from minios/memory.py.
+    title = "M4  Memory Management"
+    init_block_colors()
+    items = [("Create memory", "new empty memory of N KB"),
+             ("Allocate (malloc)", "PID, size, first / best / worst fit"),
+             ("Free a process", "its block becomes a hole, holes merge"),
+             ("Show memory map", "coloured bar, blocks, fragmentation"),
+             ("Compare first / best / worst", "which hole each would choose"),
+             ("Build fragmented example", "1000 KB, holes 300 / 100 / 400 KB"),
+             ("Paging", "page size, page table, translate")]
+    while True:
+        mem = state.memory
+        if mem is None:
+            intro = "No memory yet: start with 1 (or 6 for the example)"
+        else:
+            free, largest = mem.stats()
+            intro = f"Memory {mem.total} KB   free {free} KB   largest hole {largest} KB"
+        choice = ui.menu(title, items, intro)
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                size = parse_int(ui.ask("Memory size in KB [Enter = 1000]:", "1000"),
+                                 "memory size", 1)
+                state.memory = ContiguousMemory(size)
+                memory_map(ui, state.memory, f"Memory created: {size} KB")
+            elif choice == 1:
+                mem = need_memory(state)
+                pid = parse_int(ui.ask("PID:"), "pid", 0)
+                size = parse_int(ui.ask("Size in KB:"), "size", 1)
+                strategy = ask_strategy(ui)
+                start = mem.malloc(pid, size, strategy)
+                memory_map(ui, mem, f"P{pid} allocated {size} KB at [{start}-{start + size}] "
+                                    f"using {strategy} fit")
+            elif choice == 2:
+                mem = need_memory(state)
+                pid = parse_int(ui.ask("PID to free:"), "pid", 0)
+                mem.free(pid)
+                memory_map(ui, mem, f"P{pid} freed (neighbouring holes were merged)")
+            elif choice == 3:
+                memory_map(ui, need_memory(state))
+            elif choice == 4:
+                compare_fits(ui, need_memory(state))
+            elif choice == 5:
+                state.memory = mem = ContiguousMemory(1000)
+                for action, pid, size in EXAMPLE_STEPS:
+                    if action == "malloc":
+                        mem.malloc(pid, size, "first")
+                    else:
+                        mem.free(pid)
+                memory_map(ui, mem, "Built with real calls: malloc P1 300, P2 100, P3 100, "
+                                    "P4 100 (first fit), then free P1 and P3")
+            elif choice == 6:
+                paging_screen(ui, state)
         except MiniOSError as e:
             show_error(ui, title, e)
