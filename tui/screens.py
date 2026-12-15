@@ -4,11 +4,13 @@ it returns. Errors from the backend (MiniOSError) are shown as ERR <code>,
 exactly like the command shell."""
 import contextlib
 import curses
+import os
+import subprocess
 import tempfile
 import threading
 import time
 
-from minios import banker, probe, scheduler, sync_lab
+from minios import banker, bench, probe, scheduler, sync_lab
 from minios.memory import STRATEGIES, ContiguousMemory
 from minios.pcb import MiniOSError, parse_int
 
@@ -816,5 +818,155 @@ def probe_screen(ui, state):
             else:
                 ui.view(title + "  -  system info (run 1)",
                         last["system"] or [("(no system info: the probe did not run)", WARN)])
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+# ---------------------------------------------------------------- M6 -------
+
+BENCH_CSV = os.path.join("results", "bench.csv")
+PLOTS = os.path.join("results", "plots")
+
+
+def run_label(r):
+    return r["algo"] + (f"-q{r['quantum']}" if r["quantum"] else "")
+
+
+def bench_means(rows):
+    """Mean avg_wt, avg_rt and switches over all seeds, per (workload, algorithm)."""
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["workload"], run_label(r)), []).append(r)
+    return {key: {k: sum(r[k] for r in rs) / len(rs) for k in ("avg_wt", "avg_rt", "switches")}
+            for key, rs in groups.items()}
+
+
+def same_as_saved(rows):
+    """Write the rows with bench.write_csv() into a temporary folder and compare the
+    bytes with results/bench.csv (None if that file does not exist)."""
+    if not os.path.isfile(BENCH_CSV):
+        return None
+    with tempfile.TemporaryDirectory() as folder:
+        path = bench.write_csv(rows, os.path.join(folder, "bench.csv"))
+        with open(path, "rb") as new, open(BENCH_CSV, "rb") as saved:
+            return new.read() == saved.read()
+
+
+def bar(value, largest, width=30):
+    return "#" * max(1, round(value / largest * width)) if largest else ""
+
+
+def summary_lines(result):
+    # CLO 3: the mean over the seeds of every algorithm on every workload, with a
+    # text bar for the waiting time, like plot 1 of analysis.py.
+    rows, seeds = result["rows"], result["seeds"]
+    means = bench_means(rows)
+    same = same_as_saved(rows)
+    lines = [f"{len(rows)} runs = 3 workloads x {len(seeds)} seeds (seeds {seeds[0]}-{seeds[-1]}) "
+             f"x 9 algorithm settings, {bench.PROCESSES} processes each", ""]
+    if same is None:
+        lines.append((f"({BENCH_CSV} not found, nothing to compare)", WARN))
+    elif seeds != bench.SEEDS:
+        lines.append((f"Seeds {seeds[0]}-{seeds[-1]} are not the seeds of {BENCH_CSV} "
+                      f"(1-10), so these numbers are expected to differ", INFO))
+    else:
+        lines.append((f"Same bytes as {BENCH_CSV} (reproducible with the same seeds): "
+                      f"{yes_no(same)}", OK if same else WARN))
+    for kind in bench.WORKLOADS:
+        part = {lab: m for (k, lab), m in means.items() if k == kind}
+        largest = max(m["avg_wt"] for m in part.values())
+        table = [[lab, f"{m['avg_wt']:.2f}", f"{m['avg_rt']:.2f}", f"{m['switches']:.1f}",
+                  bar(m["avg_wt"], largest)] for lab, m in part.items()]
+        best = min(part, key=lambda lab: part[lab]["avg_wt"])
+        lines += ["", (f"{kind}  (mean over {len(seeds)} seeds)", INFO)]
+        lines += table_lines(["ALGORITHM", "MEAN_WT", "MEAN_RT", "SWITCHES", "WAITING TIME"],
+                             table)
+        lines.append((f"Lowest mean waiting time: {best} ({part[best]['avg_wt']:.2f})", OK))
+    return lines
+
+
+def quantum_lines(result):
+    # Lecture 7: RR quantum sweep (q = 1, 2, 4, 8, 16), like plot 2 of analysis.py:
+    # a bigger quantum means fewer context switches but RR acts more like FCFS.
+    means = bench_means(result["rows"])
+    lines = ["Round Robin with quantum 1, 2, 4, 8 and 16 (mean over the seeds)"]
+    for kind in bench.WORKLOADS:
+        part = [(q, means[(kind, f"rr-q{q}")]) for q in bench.QUANTUMS]
+        most_wt = max(m["avg_wt"] for _, m in part)
+        most_sw = max(m["switches"] for _, m in part)
+        table = [[q, f"{m['avg_wt']:.2f}", bar(m["avg_wt"], most_wt, 20),
+                  f"{m['switches']:.1f}", bar(m["switches"], most_sw, 20)] for q, m in part]
+        fewer = all(a["switches"] >= b["switches"] for (_, a), (_, b) in zip(part, part[1:]))
+        lines += ["", (kind, INFO)]
+        lines += table_lines(["QUANTUM", "MEAN_WT", "WAITING TIME", "SWITCHES",
+                              "CONTEXT SWITCHES"], table)
+        lines.append((f"Switches never go up as the quantum grows: {yes_no(fewer)}",
+                      OK if fewer else WARN))
+    return lines
+
+
+def open_plot(ui, title):
+    # Opens a PNG made earlier by analysis.py with the desktop's image viewer.
+    # Nothing in results/plots is created or changed here.
+    if not os.path.isdir(PLOTS):
+        ui.notice(title, f"No {PLOTS} folder: the plots are made by  python3 analysis.py", WARN)
+        return
+    files = sorted(f for f in os.listdir(PLOTS) if f.endswith(".png"))
+    if not files:
+        ui.notice(title, f"No PNG files in {PLOTS}", WARN)
+        return
+    choice = ui.menu(title + "  -  plots", [(f, PLOTS) for f in files[:9]],
+                     "Opens in a separate window (image viewer)")
+    if choice is None:
+        return
+    try:
+        subprocess.Popen(["xdg-open", os.path.join(PLOTS, files[choice])],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        ui.notice(title, f"Opening {files[choice]} in the image viewer")
+    except FileNotFoundError:
+        ui.notice(title, "xdg-open is not installed: open the PNG from the file manager", WARN)
+
+
+def bench_screen(ui, state):
+    # CLO 3: the benchmark of minios/bench.py (seeded workloads, all algorithms)
+    # shown as tables and text bars. results/bench.csv is never overwritten.
+    title = "M6  Benchmarking and Analysis"
+    items = [("Run the benchmark", "3 workloads x 10 seeds, all algorithms"),
+             ("Summary per workload", "mean WT / RT / switches, best algorithm"),
+             ("RR quantum sweep", "quantum 1, 2, 4, 8, 16"),
+             ("Save rows as a new CSV", "never overwrites an existing file"),
+             ("Open saved plots", "PNG files in results/plots")]
+    last = getattr(state, "bench", None)
+    while True:
+        intro = ("Not run yet in this TUI session" if last is None else
+                 f"Last run: {len(last['rows'])} rows, seeds "
+                 f"{last['seeds'][0]}-{last['seeds'][-1]}")
+        choice = ui.menu(title, items, intro)
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                first = parse_int(ui.ask("First seed [Enter = 1, same as results/bench.csv]:",
+                                         "1"), "seed", 0)
+                seeds = list(range(first, first + len(bench.SEEDS)))
+                last = state.bench = {"seeds": seeds, "rows": bench.run_all(seeds)}
+                ui.view(title + "  -  summary", summary_lines(last))
+            elif choice == 4:
+                open_plot(ui, title)
+            elif last is None:
+                ui.notice(title, "Run the benchmark first (option 1).", WARN)
+            elif choice == 1:
+                ui.view(title + "  -  summary", summary_lines(last))
+            elif choice == 2:
+                ui.view(title + "  -  RR quantum sweep", quantum_lines(last))
+            elif choice == 3:
+                path = ui.ask("New CSV file [Enter = results/bench_tui.csv]:",
+                              os.path.join("results", "bench_tui.csv"))
+                if os.path.exists(path):
+                    raise MiniOSError(6, f"{path} already exists: choose a new name "
+                                         f"(existing files are never overwritten)")
+                bench.write_csv(last["rows"], path)
+                ui.notice(title, f"Wrote {len(last['rows'])} rows to {path}")
         except MiniOSError as e:
             show_error(ui, title, e)
