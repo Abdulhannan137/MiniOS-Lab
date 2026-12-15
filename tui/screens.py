@@ -2,11 +2,13 @@
 (minios.pcb, scheduler, sync_lab, banker, memory, probe, bench) and shows what
 it returns. Errors from the backend (MiniOSError) are shown as ERR <code>,
 exactly like the command shell."""
+import contextlib
 import curses
+import tempfile
 import threading
 import time
 
-from minios import banker, scheduler, sync_lab
+from minios import banker, probe, scheduler, sync_lab
 from minios.memory import STRATEGIES, ContiguousMemory
 from minios.pcb import MiniOSError, parse_int
 
@@ -271,7 +273,7 @@ def run_live(ui, title, what, job, log=None):
     worker.start()
     while worker.is_alive():
         h, _ = ui.size()
-        y = ui.frame(title, "Real threads are running ... please wait")
+        y = ui.frame(title, "Real threads are running or precesses ... please wait")
         ui.put(y, 2, f"{what}   ({time.perf_counter() - start:.1f} s)",
                curses.color_pair(WARN) | curses.A_BOLD)
         if log is not None:
@@ -706,5 +708,113 @@ def memory_screen(ui, state):
                                     "P4 100 (first fit), then free P1 and P3")
             elif choice == 6:
                 paging_screen(ui, state)
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+
+# ---------------------------------------------------------------- M5 -------
+
+class PrintLog:
+    """A file-like object for redirect_stdout: every line the backend prints is
+    kept (lines) and also sent to a LineLog, so the TUI can show it live."""
+
+    def __init__(self, log):
+        self.log, self.part, self.lines = log, "", []
+
+    def write(self, text):
+        self.part += text
+        while "\n" in self.part:
+            line, self.part = self.part.split("\n", 1)
+            self.lines.append(line)
+            self.log(line)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def mean(rows, group, nice, key):
+    part = [r[key] for r in rows if r["group"] == group and r["nice"] == nice]
+    return sum(part) / len(part)
+
+
+def run_probe(ui, title, runs):
+    # Lecture 3, 4 and 7: probe.main() starts real child processes pinned to CPU
+    # core 0 with nice 0, 5 and 10 and reads their counters from /proc. It writes
+    # into a temporary folder, so results/probe.csv and results/system.txt are
+    # never overwritten; its printed lines are captured by PrintLog.
+    log = LineLog()
+    out = PrintLog(log)
+    with tempfile.TemporaryDirectory() as folder:
+        def job():
+            with contextlib.redirect_stdout(out):
+                return probe.main(runs, folder)
+        rows = run_live(ui, title, f"Linux probe: {runs} run(s) of 3 CPU-bound + 3 I/O-bound "
+                                   f"processes on core 0", job, log)
+        system = []
+        if rows:
+            with open(f"{folder}/system.txt") as f:
+                system = f.read().splitlines()
+    return {"runs": runs, "rows": rows, "printed": out.lines, "system": system}
+
+
+def probe_lines(result):
+    rows = result["rows"]
+    if not rows:                              # probe.main printed ERR 9 and stopped
+        return [(line, ERROR) for line in result["printed"]]
+    start = next(i for i, line in enumerate(result["printed"]) if line.startswith("GROUP"))
+    lines = [f"Real processes measured with /proc  ({result['runs']} run(s), "
+             f"{len(rows)} processes, mean per group and nice value):", ""]
+    lines += result["printed"][start:] + [""]
+    cpu_order = mean(rows, "cpu", 0, "wall_s") < mean(rows, "cpu", 10, "wall_s")
+    io_voluntary = all(mean(rows, "io", n, "voluntary_ctxt_switches") >
+                       mean(rows, "io", n, "nonvoluntary_ctxt_switches") for n in probe.NICE_VALUES)
+    cpu_forced = all(mean(rows, "cpu", n, "nonvoluntary_ctxt_switches") >
+                     mean(rows, "cpu", n, "voluntary_ctxt_switches") for n in probe.NICE_VALUES)
+    lines += [("Checks on these measurements:", INFO),
+              (f"CPU-bound: nice 0 finished before nice 10 (mean wall time): {yes_no(cpu_order)}",
+               OK if cpu_order else WARN),
+              (f"CPU-bound: more non-voluntary switches (pre-empted by the kernel): "
+               f"{yes_no(cpu_forced)}", OK if cpu_forced else WARN),
+              (f"I/O-bound: more voluntary switches (they block on disk / sleep): "
+               f"{yes_no(io_voluntary)}", OK if io_voluntary else WARN), "",
+              "Saved only in a temporary folder that is now deleted: results/ was not changed.",
+              "", ("Every process:", INFO)]
+    table = [[r["run"], r["group"], r["nice"], r["pid"], f"{r['wall_s']:.3f}",
+              f"{r['user_s']:.2f}", f"{r['sys_s']:.2f}", r["voluntary_ctxt_switches"],
+              r["nonvoluntary_ctxt_switches"]]
+             for r in sorted(rows, key=lambda r: (r["run"], r["group"], r["nice"]))]
+    return lines + table_lines(["RUN", "GROUP", "NICE", "PID", "WALL_S", "USER_S", "SYS_S",
+                                "VOLUNTARY", "NONVOLUNTARY"], table)
+
+
+def probe_screen(ui, state):
+    # Lecture 3: the Ubuntu validation experiment of minios/probe.py (taskset,
+    # nice, /proc/<pid>/stat and status, waitid WNOWAIT) shown inside the TUI.
+    title = "M5  Linux Process Probe"
+    items = [("Run the probe", "real processes, nice 0 / 5 / 10, core 0"),
+             ("Show last results", "means, checks, every process"),
+             ("Show system info", "uname -r, ps, pstree from run 1")]
+    last = getattr(state, "probe", None)
+    while True:
+        intro = ("Not run yet in this TUI session" if last is None else
+                 f"Last run: {last['runs']} run(s), {len(last['rows'])} processes measured")
+        choice = ui.menu(title, items, intro)
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                runs = parse_int(ui.ask(f"Number of runs [Enter = {probe.RUNS}]:",
+                                        str(probe.RUNS)), "runs", 1)
+                last = state.probe = run_probe(ui, title, runs)
+                ui.view(title + "  -  results", probe_lines(last))
+            elif last is None:
+                ui.notice(title, "Run the probe first (option 1).", WARN)
+            elif choice == 1:
+                ui.view(title + "  -  results", probe_lines(last))
+            else:
+                ui.view(title + "  -  system info (run 1)",
+                        last["system"] or [("(no system info: the probe did not run)", WARN)])
         except MiniOSError as e:
             show_error(ui, title, e)
