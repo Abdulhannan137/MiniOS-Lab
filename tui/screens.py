@@ -6,7 +6,7 @@ import curses
 import threading
 import time
 
-from minios import scheduler, sync_lab
+from minios import banker, scheduler, sync_lab
 from minios.pcb import MiniOSError, parse_int
 
 from . import gantt
@@ -375,5 +375,123 @@ def sync_screen(ui, state):
             return
         try:
             demos[choice](ui, title)
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+
+# ---------------------------------------------------------------- M3 -------
+
+BANKERS = "workloads/bankers.txt"
+REASONS = {
+    "GRANTED": "All 3 checks passed and the new state is safe, so the resources were given.",
+    "DENIED (exceeds need)": "Check 1 failed: Request > Need (more than its declared maximum).",
+    "DENIED (insufficient available)": "Check 2 failed: Request > Available, so the process must wait.",
+    "DENIED (unsafe state)": "Check 3 failed: granting would make the state unsafe, so it was "
+                             "rolled back.",
+}
+
+
+def vec(row):
+    return " ".join(str(x) for x in row)
+
+
+def banker_lines(b):
+    """Allocation, Max and Need side by side, then Available and the safety result."""
+    need = b.need()
+    rows = [[f"P{i}", vec(b.allocation[i]), vec(b.maximum[i]), vec(need[i])]
+            for i in range(b.n)]
+    lines = [f"Resources: {' '.join(chr(65 + j) for j in range(b.m))}   "
+             f"(Need = Max - Allocation)", ""]
+    lines += table_lines(["PROCESS", "ALLOCATION", "MAX", "NEED"], rows)
+    lines += ["", (f"Available: {vec(b.available)}", INFO), ""]
+    safe, sequence = b.safety()
+    if safe:
+        lines.append(("SAFE: " + ",".join(f"P{i}" for i in sequence), OK))
+    else:
+        lines.append(("UNSAFE", ERROR))
+    return lines
+
+
+def safety_lines(b):
+    # Lecture 10: shows the order returned by Banker.safety() and how Work grows:
+    # a process that finishes gives back its Allocation (Work = Work + Allocation).
+    safe, sequence = b.safety()
+    need, work, rows = b.need(), list(b.available), []
+    for step, i in enumerate(sequence, 1):
+        after = [w + a for w, a in zip(work, b.allocation[i])]
+        rows.append([step, f"P{i}", vec(need[i]), vec(work), vec(b.allocation[i]), vec(after)])
+        work = after
+    lines = ["Work starts as Available. A process can finish when Need <= Work;",
+             "then it gives back its Allocation, so Work = Work + Allocation.", ""]
+    lines += table_lines(["STEP", "PROCESS", "NEED", "WORK BEFORE", "+ ALLOCATION",
+                          "WORK AFTER"], rows) + [""]
+    if safe:
+        lines.append(("SAFE: every process can finish in the order "
+                      + " -> ".join(f"P{i}" for i in sequence), OK))
+    else:
+        lines.append(("UNSAFE: these processes can never finish:", ERROR))
+        for i in range(b.n):
+            if i not in sequence:
+                lines.append((f"  P{i} needs {vec(need[i])} but Work is only {vec(work)}", ERROR))
+    return lines
+
+
+def request_lines(b, pid, req):
+    # Lecture 11: resource-request algorithm. Banker.request() checks
+    # Request <= Need, Request <= Available, then the safety of the new state.
+    before = vec(b.available)
+    result = b.request(pid, req)
+    lines = [f"Request by P{pid}: {vec(req)}", "",
+             (f"Result: {result}", OK if result == "GRANTED" else ERROR),
+             REASONS.get(result, ""), ""]
+    if result == "GRANTED":
+        lines.append(f"Available changed: {before}  ->  {vec(b.available)}")
+    else:
+        lines.append("Nothing changed: the state is the same as before the request.")
+    return lines + ["", ("Current state:", INFO)] + banker_lines(b)
+
+
+def banker_screen(ui, state):
+    # Lecture 10 and 11: deadlock avoidance with minios/banker.py. The state is
+    # shared with the rest of the TUI, so a granted request stays granted.
+    title = "M3  Banker's Algorithm"
+    if state.bank_state is None:
+        try:
+            state.bank_state = banker.load_banker(BANKERS)
+            ui.notice(title, f"No Banker's state yet, so {BANKERS} was loaded "
+                             f"({state.bank_state.n} processes, {state.bank_state.m} "
+                             f"resources).", INFO)
+        except MiniOSError as e:
+            show_error(ui, title, e)
+            return
+    items = [("Show matrices", "Allocation, Max, Need, Available"),
+             ("Safety algorithm", "safe sequence step by step"),
+             ("Request resources", "granted or denied, with the reason"),
+             ("Load Banker file", "starts again from the file")]
+    while True:
+        b = state.bank_state
+        safe, _ = b.safety()
+        choice = ui.menu(title, items, f"{b.n} processes, {b.m} resources   Available: "
+                                       f"{vec(b.available)}   State: "
+                                       f"{'SAFE' if safe else 'UNSAFE'}")
+        if choice is None:
+            return
+        try:
+            if choice == 0:
+                ui.view(title + "  -  matrices", banker_lines(b))
+            elif choice == 1:
+                ui.view(title + "  -  safety algorithm", safety_lines(b))
+            elif choice == 2:
+                pid = banker.parse_pid(ui.ask(f"Process (P0 to P{b.n - 1}):"))
+                words = ui.ask(f"Request: {b.m} numbers with spaces, e.g. "
+                               f"{vec([1] + [0] * (b.m - 1))}:").split()
+                req = [parse_int(x, "resource", 0) for x in words]
+                ui.view(title + "  -  request", request_lines(b, pid, req))
+            elif choice == 3:
+                path = ui.ask(f"Banker file [Enter = {BANKERS}]:", BANKERS)
+                state.bank_state = banker.load_banker(path)
+                ui.notice(title, f"Loaded {path}: {state.bank_state.n} processes, "
+                                 f"{state.bank_state.m} resources")
         except MiniOSError as e:
             show_error(ui, title, e)
