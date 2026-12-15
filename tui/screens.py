@@ -3,8 +3,10 @@
 it returns. Errors from the backend (MiniOSError) are shown as ERR <code>,
 exactly like the command shell."""
 import curses
+import threading
+import time
 
-from minios import scheduler
+from minios import scheduler, sync_lab
 from minios.pcb import MiniOSError, parse_int
 
 from . import gantt
@@ -226,5 +228,152 @@ def scheduling_screen(ui, state):
             else:
                 label, algo, _ = ALGOS[choice]
                 gantt_view(ui, label, algo, quantum, procs)
+        except MiniOSError as e:
+            show_error(ui, title, e)
+
+
+# ---------------------------------------------------------------- M2 -------
+
+class LineLog:
+    """Collects the backend's event messages instead of printing them, so the
+    TUI can show them on screen. Same time stamp format as sync_lab.EventLog."""
+
+    def __init__(self):
+        self.start = time.perf_counter()
+        self.lock = threading.Lock()          # many threads call it at once
+        self.lines = []
+
+    def __call__(self, message):
+        with self.lock:
+            self.lines.append(f"[{time.perf_counter() - self.start:6.3f}s] {message}")
+
+    def tail(self, count):
+        with self.lock:
+            return self.lines[-count:] if count > 0 else []
+
+
+def run_live(ui, title, what, job, log=None):
+    """Run one sync_lab demo in a helper thread and redraw the screen while its
+    real threads work. Only the main thread draws (curses is not thread-safe).
+    join(timeout=0.1) waits for the demo at most 0.1 s, then redraws; it does
+    not slow the demo threads down and is not a CPU simulation."""
+    result = {}
+
+    def helper():
+        try:
+            result["value"] = job()
+        except Exception as e:                # shown after the run, not lost
+            result["error"] = e
+
+    worker = threading.Thread(target=helper, daemon=True)
+    start = time.perf_counter()
+    worker.start()
+    while worker.is_alive():
+        h, _ = ui.size()
+        y = ui.frame(title, "Real threads are running ... please wait")
+        ui.put(y, 2, f"{what}   ({time.perf_counter() - start:.1f} s)",
+               curses.color_pair(WARN) | curses.A_BOLD)
+        if log is not None:
+            for i, line in enumerate(log.tail(h - y - 4)):
+                ui.put(y + 2 + i, 2, line)
+        ui.screen.refresh()
+        worker.join(timeout=0.1)
+    curses.flushinp()                         # ignore keys pressed while running
+    ui.screen.clear()                         # repaint the next screen completely
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
+def yes_no(ok):
+    return "YES" if ok else "NO"
+
+
+def race_demo(ui, title):
+    # Lecture 8: critical section problem. sync_lab.race() runs real threads on a
+    # shared counter, first WITHOUT and then WITH a lock (same as: sync race).
+    n = parse_int(ui.ask("Number of threads [Enter = 2]:", "2"), "threads", 1)
+    rows, lost = [], {}
+    for use_lock in (False, True):
+        label = "WITH lock" if use_lock else "WITHOUT lock"
+        r = run_live(ui, title, f"Race {label}: {n} threads x "
+                                f"{sync_lab.RACE_INCREMENTS:,} increments",
+                     lambda: sync_lab.race(use_lock=use_lock, threads=n))
+        rows.append([label, f"{r['expected']:,}", f"{r['total']:,}", f"{r['lost']:,}"])
+        lost[use_lock] = r["lost"]
+    lines = [f"Race: {n} threads each add 1 to a shared counter "
+             f"{sync_lab.RACE_INCREMENTS:,} times", ""]
+    lines += table_lines(["CASE", "EXPECTED", "TOTAL", "LOST_UPDATES"], rows) + [""]
+    if lost[False] > 0:
+        lines.append((f"WITHOUT lock: {lost[False]:,} updates were lost "
+                      f"(race condition)", ERROR))
+    else:
+        lines.append(("WITHOUT lock: no updates were lost in this run "
+                      "(needs 2 or more threads)", WARN))
+    lines.append((f"WITH lock:    lost updates = {lost[True]}  "
+                  f"(correct: {yes_no(lost[True] == 0)})", OK if lost[True] == 0 else ERROR))
+    lines += ["", "Why: counter += 1 is three steps (read, add, write). Without a lock",
+              "another thread can run between the read and the write, and its update",
+              "is overwritten. The lock makes the three steps one critical section."]
+    ui.view(title + "  -  race condition", lines)
+
+
+def buffer_demo(ui, title):
+    # Lecture 8: producer-consumer. sync_lab.bounded_buffer() uses a mutex and the
+    # semaphores 'empty' and 'full'; its log lines are collected by LineLog.
+    n = parse_int(ui.ask("Producers and consumers each [Enter = 2]:", "2"), "threads", 1)
+    seconds = parse_int(ui.ask("Seconds to run [Enter = 2]:", "2"), "seconds", 1)
+    log = LineLog()
+    s = run_live(ui, title, f"Bounded buffer: {n} producers, {n} consumers, buffer size "
+                            f"{sync_lab.BUFFER_SIZE}, {seconds} s",
+                 lambda: sync_lab.bounded_buffer(n, n, seconds, log=log), log)
+    balanced = s["produced"] == s["consumed"] + s["left_in_buffer"]
+    safe = s["max_in_buffer"] <= sync_lab.BUFFER_SIZE
+    lines = [(f"RESULT: produced={s['produced']} consumed={s['consumed']} "
+              f"left_in_buffer={s['left_in_buffer']} max_in_buffer={s['max_in_buffer']}"
+              f"/{sync_lab.BUFFER_SIZE}", OK),
+             (f"Every item accounted for (produced = consumed + left): {yes_no(balanced)}",
+              OK if balanced else ERROR),
+             (f"Buffer never went over its size {sync_lab.BUFFER_SIZE}: {yes_no(safe)}",
+              OK if safe else ERROR),
+             "", (f"Event log ({len(log.lines)} events, scroll with Up/Down/PgDn):", INFO)]
+    ui.view(title + "  -  bounded buffer", lines + log.lines)
+
+
+def philosophers_demo(ui, title):
+    # Lecture 9: dining philosophers. sync_lab.philosophers() breaks circular wait
+    # by taking the lower-numbered fork first, so deadlock cannot happen.
+    n = parse_int(ui.ask("Number of philosophers [Enter = 5]:", "5"), "philosophers", 1)
+    if n < 2:
+        raise MiniOSError(3, "need at least 2 philosophers")
+    seconds = parse_int(ui.ask("Seconds to run [Enter = 2]:", "2"), "seconds", 1)
+    log = LineLog()
+    meals = run_live(ui, title, f"Dining philosophers: {n} philosophers, {seconds} s, "
+                                f"lower-numbered fork first",
+                     lambda: sync_lab.philosophers(n, seconds, log=log), log)
+    rows = [[f"P{i}", m, "#" * min(m, 40)] for i, m in enumerate(meals)]
+    lines = table_lines(["PHILOSOPHER", "MEALS", ""], rows) + [""]
+    lines += [(f"Every philosopher ate at least once: {yes_no(min(meals) > 0)}",
+               OK if min(meals) > 0 else ERROR),
+              ("No deadlock: all threads finished", OK),
+              "", (f"Event log ({len(log.lines)} events, scroll with Up/Down/PgDn):", INFO)]
+    ui.view(title + "  -  dining philosophers", lines + log.lines)
+
+
+def sync_screen(ui, state):
+    # Lecture 8 and 9: the three demos of minios/sync_lab.py with real threads,
+    # locks and semaphores (the same functions the shell's sync command uses).
+    title = "M2  Process Synchronization"
+    items = [("Race condition", "shared counter, without and with lock"),
+             ("Bounded buffer", "producer-consumer, semaphores, size 5"),
+             ("Dining philosophers", "lower-numbered fork first, no deadlock")]
+    demos = [race_demo, buffer_demo, philosophers_demo]
+    while True:
+        choice = ui.menu(title, items, "Real Python threads (threading module), "
+                                       "same code as the shell's sync command")
+        if choice is None:
+            return
+        try:
+            demos[choice](ui, title)
         except MiniOSError as e:
             show_error(ui, title, e)
